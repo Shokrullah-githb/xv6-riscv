@@ -28,13 +28,15 @@ main(void)
     exit(1);
   }
 
-  printf("PID\tPPID\tSTATE\tSIZE\tNAME\n");
+  printf("PID\tPPID\tSTATE\tPRIORITY\tTICKS\tSIZE\tNAME\n");
 
   for (int i = 0; i < count; i++) {
-    printf("%d\t%d\t%s\t%ld\t%s\n",
+    printf("%d\t%d\t%s\t%d\t%d\t%ld\t%s\n",
            info[i].pid,
            info[i].ppid,
            state_name(info[i].state),
+           info[i].priority,
+           info[i].ticks_used,
            info[i].sz,
            info[i].name);
   }

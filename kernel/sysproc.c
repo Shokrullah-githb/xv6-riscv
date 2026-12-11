@@ -145,6 +145,8 @@ sys_getprocs(void)
     if (p->state != UNUSED) {
       infos[count].pid = p->pid;
       infos[count].state = p->state;
+      infos[count].priority = p->priority;
+      infos[count].ticks_used = p->ticks_used;
       infos[count].sz = p->sz;
       safestrcpy(infos[count].name, p->name,
                  sizeof(infos[count].name));
