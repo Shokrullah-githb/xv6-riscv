@@ -3,6 +3,9 @@
 
 #define MAX_PROCS 64
 
+// Store process information outside the user stack.
+static struct pinfo info[MAX_PROCS];
+
 char *
 state_name(int state)
 {
@@ -19,8 +22,6 @@ state_name(int state)
 int
 main(void)
 {
-  struct pinfo info[MAX_PROCS];
-
   int count = getprocs(info, MAX_PROCS);
 
   if (count < 0) {
@@ -28,14 +29,17 @@ main(void)
     exit(1);
   }
 
-  printf("PID\tPPID\tSTATE\tPRIORITY\tTICKS\tSIZE\tNAME\n");
+  printf("PID\tPPID\tSTATE\tQUEUE\tWAIT\tBURST\tCONF\tTICKS\tSIZE\tNAME\n");
 
   for (int i = 0; i < count; i++) {
-    printf("%d\t%d\t%s\t%d\t%d\t%ld\t%s\n",
+    printf("%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%ld\t%s\n",
            info[i].pid,
            info[i].ppid,
            state_name(info[i].state),
-           info[i].priority,
+           info[i].queue,
+           info[i].wait_ticks,
+           info[i].burst_time,
+           info[i].confidence,
            info[i].ticks_used,
            info[i].sz,
            info[i].name);

@@ -7,8 +7,10 @@
 #include "proc.h"
 #include "vm.h"
 #include "pinfo.h"
+
 extern struct proc proc[NPROC];
 extern struct spinlock wait_lock;
+
 uint64
 sys_exit(void)
 {
@@ -54,15 +56,14 @@ sys_sbrk(void)
       return -1;
     }
   } else {
-    // Lazily allocate memory for this process: increase its memory
-    // size but don't allocate memory. If the processes uses the
-    // memory, vmfault() will allocate it.
+    // Lazily allocate memory.
     if (addr + n < addr)
       return -1;
     if (addr + n > TRAPFRAME)
       return -1;
     myproc()->sz += n;
   }
+
   return addr;
 }
 
@@ -75,18 +76,22 @@ sys_pause(void)
   argint(0, &n);
   if (n < 0)
     n = 0;
+
   acquire(&tickslock);
   ticks0 = ticks;
+
   while (ticks - ticks0 < n) {
     if (killed(myproc())) {
       release(&tickslock);
       return -1;
     }
+
     sleep_prepare(&ticks);
     release(&tickslock);
     sleep();
     acquire(&tickslock);
   }
+
   release(&tickslock);
   return 0;
 }
@@ -100,8 +105,7 @@ sys_kill(void)
   return kkill(pid);
 }
 
-// return how many clock tick interrupts have occurred
-// since start.
+// Return how many clock ticks have occurred since start.
 uint64
 sys_uptime(void)
 {
@@ -110,8 +114,10 @@ sys_uptime(void)
   acquire(&tickslock);
   xticks = ticks;
   release(&tickslock);
+
   return xticks;
 }
+
 uint64
 sys_getprocs(void)
 {
@@ -119,6 +125,7 @@ sys_getprocs(void)
   uint64 bytes;
   int max;
   int count = 0;
+
   struct proc *p;
   struct proc *parent;
   struct proc *cur = myproc();
@@ -143,11 +150,20 @@ sys_getprocs(void)
     acquire(&p->lock);
 
     if (p->state != UNUSED) {
+      // Basic process information.
       infos[count].pid = p->pid;
       infos[count].state = p->state;
       infos[count].priority = p->priority;
       infos[count].ticks_used = p->ticks_used;
+
+      // Hybrid MLFQ information.
+      infos[count].queue = p->queue;
+      infos[count].wait_ticks = p->wait_ticks;
+      infos[count].burst_time = p->burst_time;
+      infos[count].confidence = p->confidence;
+
       infos[count].sz = p->sz;
+
       safestrcpy(infos[count].name, p->name,
                  sizeof(infos[count].name));
 

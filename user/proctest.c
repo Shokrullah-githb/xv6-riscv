@@ -1,6 +1,11 @@
 #include "kernel/types.h"
 #include "user/user.h"
 
+#define MAX_PROCS 64
+
+// Keep the process information outside the user stack.
+static struct pinfo info[MAX_PROCS];
+
 int
 main(void)
 {
@@ -26,14 +31,17 @@ main(void)
   // Wait before collecting process information.
   sleep(10);
 
-  struct pinfo info[64];
-
   // Test 1: Normal case (max = 64).
-  int count = getprocs(info, 64);
+  int count = getprocs(info, MAX_PROCS);
 
   printf("\nTest 1: max = 64\n");
   printf("Processes found: %d\n", count);
   printf("PID\tPPID\tSTATE\tNAME\n");
+
+  if (count < 0) {
+    printf("getprocs failed\n");
+    exit(1);
+  }
 
   for (int i = 0; i < count; i++) {
     printf("%d\t%d\t%d\t%s\n",
@@ -56,7 +64,7 @@ main(void)
   printf("Return value: %d\n", invalid_max);
 
   // Test 4: Invalid buffer address.
-  int invalid_buffer = getprocs((struct pinfo *)0, 64);
+  int invalid_buffer = getprocs((struct pinfo *)0, MAX_PROCS);
 
   printf("\nTest 4: buffer = 0\n");
   printf("Return value: %d\n", invalid_buffer);
@@ -65,6 +73,8 @@ main(void)
   for (int i = 0; i < 3; i++) {
     wait(0);
   }
+
+  printf("\nProcess information test completed.\n");
 
   exit(0);
 }
