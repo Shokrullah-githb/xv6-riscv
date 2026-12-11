@@ -519,6 +519,38 @@ yield(void)
   release(&p->lock);
 }
 
+// Account for one CPU timer tick and demote the process when needed.
+void
+mlfq_tick(void)
+{
+  struct proc *p = myproc();
+
+  if (p == 0)
+    return;
+
+  acquire(&p->lock);
+
+  if (p->state == RUNNING) {
+    if (p->priority < 0 || p->priority >= MLFQ_LEVELS) {
+      p->priority = 0;
+      p->ticks_used = 0;
+    }
+
+    p->ticks_used++;
+
+    int quantum = 1 << p->priority;
+
+    if (p->ticks_used >= quantum) {
+      if (p->priority < MLFQ_LEVELS - 1)
+        p->priority++;
+
+      p->ticks_used = 0;
+    }
+  }
+
+  release(&p->lock);
+}
+
 // A fork child's very first scheduling by scheduler()
 // will swtch to forkret.
 void
