@@ -142,6 +142,7 @@ UPROGS=\
 	$U/_mkdir\
 	$U/_ps\
 	$U/_proctest\
+	$U/_mlfqtest\
 	$U/_rm\
 	$U/_sh\
 	$U/_stressfs\
