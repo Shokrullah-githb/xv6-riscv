@@ -18,22 +18,224 @@ struct spinlock pid_lock;
 extern struct spinlock tickslock;
 extern uint ticks;
 
-static uint last_mlfq_boost_tick;
-
 extern void forkret(void);
 static void freeproc(struct proc *p);
 
-extern char trampoline[]; // trampoline.S
+extern char trampoline[];
 
-// helps ensure that wakeups of wait()ing
-// parents are not lost. helps obey the
-// memory model when using p->parent.
-// must be acquired before any p->lock.
+// Protects parent-child relationships.
 struct spinlock wait_lock;
 
+#ifdef SCHEDULER_MLFQ
+
+// Protects scheduler decisions across CPUs.
+static struct spinlock scheduler_lock;
+
+// Last process selected from the RR queue.
+static int rr_last_index;
+
+// Linear Congruential Generator state.
+static uint lcg_state = 1;
+
+struct sjf_candidate {
+  struct proc *p;
+  int burst_time;
+  int confidence;
+};
+
+// Generate a pseudo-random number between 0 and 99.
+// LCG: X(n+1) = (a * X(n) + c) mod m
+// a = 1103515245, c = 12345, m = 2^31
+static uint
+lcg_random_100(void)
+{
+  lcg_state = (uint)(((uint64)1103515245 * lcg_state + 12345)
+                     % 2147483648ULL);
+
+  return lcg_state % 100;
+}
+
+// Select the next runnable process from queue 1 using Round Robin.
+// Returns with the selected process lock held.
+static struct proc *
+pick_rr_queue(void)
+{
+  struct proc *p;
+
+  for (int step = 1; step <= NPROC; step++) {
+    int index = (rr_last_index + step) % NPROC;
+
+    p = &proc[index];
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE && p->queue == QUEUE_RR) {
+      p->state = RUNNING;
+      p->wait_ticks = 0;
+      p->ticks_used = 0;
+
+      rr_last_index = index;
+      return p;
+    }
+
+    release(&p->lock);
+  }
+
+  return 0;
+}
+
+// Select a process from queue 2 using probabilistic SJF.
+// Returns with the selected process lock held.
+static struct proc *
+pick_sjf_queue(void)
+{
+  struct proc *p;
+  struct sjf_candidate candidates[NPROC];
+  int count = 0;
+
+  // Collect runnable processes from the SJF queue.
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE && p->queue == QUEUE_SJF) {
+      candidates[count].p = p;
+      candidates[count].burst_time = p->burst_time;
+      candidates[count].confidence = p->confidence;
+      count++;
+    }
+
+    release(&p->lock);
+  }
+
+  if (count == 0)
+    return 0;
+
+  // Sort candidates by Burst Time in ascending order.
+  for (int i = 1; i < count; i++) {
+    struct sjf_candidate key = candidates[i];
+    int j = i - 1;
+
+    while (j >= 0 &&
+           candidates[j].burst_time > key.burst_time) {
+      candidates[j + 1] = candidates[j];
+      j--;
+    }
+
+    candidates[j + 1] = key;
+  }
+
+  // Check candidates in SJF order.
+  // The last candidate is selected unconditionally.
+  for (int i = 0; i < count; i++) {
+    int confidence = candidates[i].confidence;
+
+    if (confidence < 0)
+      confidence = 0;
+
+    if (confidence > 100)
+      confidence = 100;
+
+    if (i == count - 1 ||
+        lcg_random_100() <= (uint)confidence) {
+
+      p = candidates[i].p;
+      acquire(&p->lock);
+
+      if (p->state == RUNNABLE &&
+          p->queue == QUEUE_SJF) {
+
+        p->state = RUNNING;
+        p->wait_ticks = 0;
+        p->ticks_used = 0;
+
+        return p;
+      }
+
+      release(&p->lock);
+      return 0;
+    }
+  }
+
+  return 0;
+}
+
+// Select the oldest runnable process from queue 3.
+// Returns with the selected process lock held.
+static struct proc *
+pick_fcfs_queue(void)
+{
+  struct proc *p;
+  struct proc *oldest = 0;
+  uint oldest_entry_tick = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE && p->queue == QUEUE_FCFS) {
+      if (oldest == 0 ||
+          (int)(p->queue_entry_tick - oldest_entry_tick) < 0) {
+        oldest = p;
+        oldest_entry_tick = p->queue_entry_tick;
+      }
+    }
+
+    release(&p->lock);
+  }
+
+  if (oldest == 0)
+    return 0;
+
+  acquire(&oldest->lock);
+
+  if (oldest->state == RUNNABLE &&
+      oldest->queue == QUEUE_FCFS) {
+
+    oldest->state = RUNNING;
+    oldest->wait_ticks = 0;
+
+    return oldest;
+  }
+
+  release(&oldest->lock);
+  return 0;
+}
+
+// Choose the highest-priority queue that has runnable processes.
+// Returns with the selected process lock held.
+static struct proc *
+pick_mlfq_process(void)
+{
+  struct proc *p;
+  int highest_queue = QUEUE_FCFS + 1;
+
+  // Find the highest-priority queue with a runnable process.
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE &&
+        p->queue >= QUEUE_RR &&
+        p->queue <= QUEUE_FCFS &&
+        p->queue < highest_queue) {
+      highest_queue = p->queue;
+    }
+
+    release(&p->lock);
+  }
+
+  if (highest_queue == QUEUE_RR)
+    return pick_rr_queue();
+
+  if (highest_queue == QUEUE_SJF)
+    return pick_sjf_queue();
+
+  if (highest_queue == QUEUE_FCFS)
+    return pick_fcfs_queue();
+
+  return 0;
+}
+
+#endif
+
 // Allocate a page for each process's kernel stack.
-// Map it high in memory, followed by an invalid
-// guard page.
 void
 proc_mapstacks(pagetable_t kpgtbl)
 {
@@ -41,14 +243,16 @@ proc_mapstacks(pagetable_t kpgtbl)
 
   for (p = proc; p < &proc[NPROC]; p++) {
     char *pa = kalloc();
+
     if (pa == 0)
       panic("kalloc");
+
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(kpgtbl, va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
   }
 }
 
-// initialize the proc table.
+// Initialize the process table.
 void
 procinit(void)
 {
@@ -57,6 +261,12 @@ procinit(void)
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
 
+#ifdef SCHEDULER_MLFQ
+  initlock(&scheduler_lock, "scheduler");
+  rr_last_index = NPROC - 1;
+  lcg_state = 1;
+#endif
+
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -64,9 +274,7 @@ procinit(void)
   }
 }
 
-// Must be called with interrupts disabled,
-// to prevent race with process being moved
-// to a different CPU.
+// Must be called with interrupts disabled.
 int
 cpuid()
 {
@@ -92,6 +300,7 @@ myproc(void)
   struct cpu *c = mycpu();
   struct proc *p = c->proc;
   pop_off();
+
   return p;
 }
 
@@ -108,10 +317,7 @@ allocpid()
   return pid;
 }
 
-// Look in the process table for an UNUSED proc.
-// If found, initialize state required to run in the kernel,
-// and return with p->lock held.
-// If there are no free procs, or a memory allocation fails, return 0.
+// Allocate an UNUSED process.
 static struct proc *
 allocproc(void)
 {
@@ -120,11 +326,10 @@ allocproc(void)
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
 
-    if (p->state == UNUSED) {
+    if (p->state == UNUSED)
       goto found;
-    } else {
-      release(&p->lock);
-    }
+
+    release(&p->lock);
   }
 
   return 0;
@@ -132,12 +337,11 @@ allocproc(void)
 found:
   p->pid = allocpid();
 
-  // Legacy MLFQ fields.
+  // Legacy scheduler fields.
   p->priority = 0;
   p->ticks_used = 0;
 
   // Hybrid MLFQ fields.
-  // New processes start in the third queue.
   p->queue = QUEUE_FCFS;
   p->queue_entry_tick = 0;
   p->wait_ticks = 0;
@@ -146,14 +350,12 @@ found:
 
   p->state = USED;
 
-  // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
     freeproc(p);
     release(&p->lock);
     return 0;
   }
 
-  // An empty user page table.
   p->pagetable = proc_pagetable(p);
 
   if (p->pagetable == 0) {
@@ -162,8 +364,6 @@ found:
     return 0;
   }
 
-  // Set up new context to start executing at forkret,
-  // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
@@ -171,8 +371,7 @@ found:
   return p;
 }
 
-// free a proc structure and the data hanging from it,
-// including user pages.
+// Free a process structure and its resources.
 // p->lock must be held.
 static void
 freeproc(struct proc *p)
@@ -193,11 +392,9 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
 
-  // Reset legacy MLFQ fields.
   p->priority = 0;
   p->ticks_used = 0;
 
-  // Reset hybrid MLFQ fields.
   p->queue = 0;
   p->queue_entry_tick = 0;
   p->wait_ticks = 0;
@@ -207,29 +404,25 @@ freeproc(struct proc *p)
   p->state = UNUSED;
 }
 
-// Create a user page table for a given process, with no user memory,
-// but with trampoline and trapframe pages.
+// Create a user page table.
 pagetable_t
 proc_pagetable(struct proc *p)
 {
   pagetable_t pagetable;
 
-  // An empty user page table.
   pagetable = uvmcreate();
 
   if (pagetable == 0)
     return 0;
 
-  // Map the trampoline code at the highest user virtual address.
-  if (mappages(pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline,
-               PTE_R | PTE_X) < 0) {
+  if (mappages(pagetable, TRAMPOLINE, PGSIZE,
+               (uint64)trampoline, PTE_R | PTE_X) < 0) {
     uvmfree(pagetable, 0);
     return 0;
   }
 
-  // Map the trapframe page just below the trampoline page.
-  if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe),
-               PTE_R | PTE_W) < 0) {
+  if (mappages(pagetable, TRAPFRAME, PGSIZE,
+               (uint64)(p->trapframe), PTE_R | PTE_W) < 0) {
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
     uvmfree(pagetable, 0);
     return 0;
@@ -238,7 +431,7 @@ proc_pagetable(struct proc *p)
   return pagetable;
 }
 
-// Free a process's page table, and free the physical memory it refers to.
+// Free a process's page table.
 void
 proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
@@ -247,7 +440,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
   uvmfree(pagetable, sz);
 }
 
-// Set up first user process.
+// Set up the first user process.
 void
 userinit(void)
 {
@@ -263,7 +456,6 @@ userinit(void)
 
   p->cwd = namei("/");
 
-  // Init starts in the first queue (Round Robin).
   p->queue = QUEUE_RR;
   p->queue_entry_tick = now;
   p->wait_ticks = 0;
@@ -274,8 +466,7 @@ userinit(void)
   release(&p->lock);
 }
 
-// Grow or shrink user memory by n bytes.
-// Return 0 on success, -1 on failure.
+// Grow or shrink user memory.
 int
 growproc(int n)
 {
@@ -285,13 +476,11 @@ growproc(int n)
   sz = p->sz;
 
   if (n > 0) {
-    if (sz + n > TRAPFRAME) {
+    if (sz + n > TRAPFRAME)
       return -1;
-    }
 
-    if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+    if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0)
       return -1;
-    }
 
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
@@ -301,8 +490,7 @@ growproc(int n)
   return 0;
 }
 
-// Create a new process, copying the parent.
-// Sets up child kernel stack to return as if from fork() system call.
+// Create a child process.
 int
 kfork(void)
 {
@@ -312,12 +500,9 @@ kfork(void)
   struct proc *np;
   struct proc *p = myproc();
 
-  // Allocate process.
-  if ((np = allocproc()) == 0) {
+  if ((np = allocproc()) == 0)
     return -1;
-  }
 
-  // Copy user memory from parent to child.
   if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
     freeproc(np);
     release(&np->lock);
@@ -326,20 +511,15 @@ kfork(void)
 
   np->sz = p->sz;
 
-  // Copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
-
-  // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  // Increment reference counts on open file descriptors.
   for (i = 0; i < NOFILE; i++) {
     if (p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   }
 
   np->cwd = idup(p->cwd);
-
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
@@ -350,14 +530,13 @@ kfork(void)
   np->parent = p;
   release(&wait_lock);
 
-  // Read current global tick.
   acquire(&tickslock);
   now = ticks;
   release(&tickslock);
 
   acquire(&np->lock);
 
-  // New child processes start in the third queue (FCFS).
+  // Ordinary child processes start in FCFS.
   np->queue = QUEUE_FCFS;
   np->queue_entry_tick = now;
   np->wait_ticks = 0;
@@ -370,8 +549,7 @@ kfork(void)
   return pid;
 }
 
-// Pass p's abandoned children to init.
-// Caller must hold wait_lock.
+// Pass abandoned children to init.
 void
 reparent(struct proc *p)
 {
@@ -385,8 +563,7 @@ reparent(struct proc *p)
   }
 }
 
-// Exit the current process. Does not return.
-// An exited process remains in the zombie state until its parent calls wait().
+// Exit the current process.
 void
 kexit(int status)
 {
@@ -395,7 +572,6 @@ kexit(int status)
   if (p == initproc)
     panic("init exiting");
 
-  // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
     if (p->ofile[fd]) {
       struct file *f = p->ofile[fd];
@@ -411,10 +587,7 @@ kexit(int status)
 
   acquire(&wait_lock);
 
-  // Give any children to init.
   reparent(p);
-
-  // Parent might be sleeping in wait().
   wakeup(p->parent);
 
   acquire(&p->lock);
@@ -424,13 +597,11 @@ kexit(int status)
 
   release(&wait_lock);
 
-  // Jump into the scheduler, never to return.
   sched();
   panic("zombie exit");
 }
 
-// Wait for a child process to exit and return its pid.
-// Return -1 if this process has no children.
+// Wait for a child process to exit.
 int
 kwait(uint64 addr)
 {
@@ -441,22 +612,19 @@ kwait(uint64 addr)
   acquire(&wait_lock);
 
   for (;;) {
-    // Scan through table looking for exited children.
     havekids = 0;
 
     for (pp = proc; pp < &proc[NPROC]; pp++) {
       if (pp->parent == p) {
-        // Make sure the child isn't still in exit() or swtch().
         acquire(&pp->lock);
-
         havekids = 1;
 
         if (pp->state == ZOMBIE) {
-          // Found one.
           pid = pp->pid;
 
           if (addr != 0 &&
-              copyout(p->pagetable, p->sz, addr, (char *)&pp->xstate,
+              copyout(p->pagetable, p->sz, addr,
+                      (char *)&pp->xstate,
                       sizeof(pp->xstate)) < 0) {
             release(&pp->lock);
             release(&wait_lock);
@@ -465,8 +633,10 @@ kwait(uint64 addr)
 
           pp->parent = 0;
           freeproc(pp);
+
           release(&pp->lock);
           release(&wait_lock);
+
           return pid;
         }
 
@@ -474,27 +644,24 @@ kwait(uint64 addr)
       }
     }
 
-    // No point waiting if this process has no children.
     if (!havekids || killed(p)) {
       release(&wait_lock);
       return -1;
     }
 
-    // Wait for a child to exit.
-    sleep_prepare(p); // DOC: wait-sleep
+    sleep_prepare(p);
     release(&wait_lock);
     sleep();
     acquire(&wait_lock);
   }
 }
 
-// Per-CPU process scheduler using the current MLFQ implementation.
+// Per-CPU process scheduler.
 void
 scheduler(void)
 {
   struct proc *p;
   struct cpu *c = mycpu();
-  int last_index = -1;
 
   c->proc = 0;
 
@@ -502,61 +669,62 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int highest_priority = MLFQ_LEVELS;
+#ifdef SCHEDULER_MLFQ
 
-    // Find the highest priority among runnable processes.
+    // Serialize scheduling decisions across CPUs.
+    acquire(&scheduler_lock);
+
+    p = pick_mlfq_process();
+
+    if (p != 0) {
+      // p->lock is still held here.
+      c->proc = p;
+
+      release(&scheduler_lock);
+
+      swtch(&c->context, &p->context);
+
+      mycpu()->intena = 0;
+      c->proc = 0;
+
+      release(&p->lock);
+    } else {
+      release(&scheduler_lock);
+      asm volatile("wfi");
+    }
+
+#else
+
+    // Default xv6 Round Robin scheduler.
+    int found = 0;
+
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
 
-      if (p->state == RUNNABLE &&
-          p->priority >= 0 &&
-          p->priority < highest_priority) {
-        highest_priority = p->priority;
+      if (p->state == RUNNABLE) {
+        p->state = RUNNING;
+        c->proc = p;
+
+        swtch(&c->context, &p->context);
+
+        mycpu()->intena = 0;
+        c->proc = 0;
+
+        found = 1;
       }
 
       release(&p->lock);
     }
 
-    int found = 0;
-
-    // Search circularly to give runnable processes a fair turn.
-    if (highest_priority < MLFQ_LEVELS) {
-      for (int step = 1; step <= NPROC; step++) {
-        int index = (last_index + step) % NPROC;
-        p = &proc[index];
-
-        acquire(&p->lock);
-
-        if (p->state == RUNNABLE &&
-            p->priority == highest_priority) {
-
-          p->state = RUNNING;
-          c->proc = p;
-
-          swtch(&c->context, &p->context);
-
-          mycpu()->intena = 0;
-          c->proc = 0;
-
-          last_index = index;
-          found = 1;
-
-          release(&p->lock);
-          break;
-        }
-
-        release(&p->lock);
-      }
-    }
-
-    if (found == 0) {
+    if (found == 0)
       asm volatile("wfi");
-    }
+
+#endif
   }
 }
 
-// Switch to scheduler. Must hold only p->lock
-// and have changed proc->state.
+// Switch to scheduler.
+// Must hold only p->lock and have changed proc->state.
 void
 sched(void)
 {
@@ -580,86 +748,105 @@ sched(void)
   mycpu()->intena = intena;
 }
 
-// Give up the CPU for one scheduling round.
+// Safely read the global clock.
+static uint
+get_ticks_snapshot(void)
+{
+  uint now;
+
+  // clockintr may already hold tickslock when calling wakeup().
+  if (holding(&tickslock))
+    return ticks;
+
+  acquire(&tickslock);
+  now = ticks;
+  release(&tickslock);
+
+  return now;
+}
+
+// Give up the CPU.
 void
 yield(void)
 {
   struct proc *p = myproc();
+  uint now = get_ticks_snapshot();
 
   acquire(&p->lock);
+
+  // If an FCFS process voluntarily releases the CPU,
+  // update its arrival time in the ready queue.
+  if (p->queue == QUEUE_FCFS)
+    p->queue_entry_tick = now;
+
+  p->wait_ticks = 0;
   p->state = RUNNABLE;
+
   sched();
   release(&p->lock);
 }
 
-// Promote all active processes to the highest MLFQ priority.
-static void
-mlfq_boost(void)
-{
-  struct proc *p;
-
-  for (p = proc; p < &proc[NPROC]; p++) {
-    acquire(&p->lock);
-
-    if (p->state != UNUSED) {
-      p->priority = 0;
-      p->ticks_used = 0;
-    }
-
-    release(&p->lock);
-  }
-}
-
-// Account for CPU time and perform periodic priority boosting.
-void
+// Account for timer ticks and perform aging.
+// Return 1 when the current process must yield.
+int
 mlfq_tick(void)
 {
-  struct proc *p = myproc();
-  int boost = 0;
+  struct proc *p;
+  struct proc *current = myproc();
+  uint now;
+  int should_yield = 0;
 
   acquire(&tickslock);
-
-  if (ticks >= last_mlfq_boost_tick + MLFQ_BOOST_INTERVAL) {
-    last_mlfq_boost_tick =
-        ticks - (ticks % MLFQ_BOOST_INTERVAL);
-    boost = 1;
-  }
-
+  now = ticks;
   release(&tickslock);
 
-  if (boost) {
-    mlfq_boost();
-    return;
-  }
+  // The global clock is advanced by CPU 0.
+  // Therefore only CPU 0 updates process waiting times.
+  if (cpuid() == 0) {
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
 
-  if (p == 0)
-    return;
+      if (p->state == RUNNABLE &&
+          (p->queue == QUEUE_SJF ||
+           p->queue == QUEUE_FCFS)) {
 
-  acquire(&p->lock);
+        p->wait_ticks++;
 
-  if (p->state == RUNNING) {
-    if (p->priority < 0 || p->priority >= MLFQ_LEVELS) {
-      p->priority = 0;
-      p->ticks_used = 0;
-    }
+        if (p->wait_ticks >= MLFQ_AGING_TICKS) {
+          // Promote one queue level.
+          p->queue--;
 
-    p->ticks_used++;
+          p->wait_ticks = 0;
+          p->queue_entry_tick = now;
+        }
+      }
 
-    int quantum = 1 << p->priority;
-
-    if (p->ticks_used >= quantum) {
-      if (p->priority < MLFQ_LEVELS - 1)
-        p->priority++;
-
-      p->ticks_used = 0;
+      release(&p->lock);
     }
   }
 
-  release(&p->lock);
+  // Only queue 1 uses a time quantum.
+  if (current != 0) {
+    acquire(&current->lock);
+
+    if (current->state == RUNNING &&
+        current->queue == QUEUE_RR) {
+
+      current->ticks_used++;
+
+      if (current->ticks_used >= MLFQ_RR_QUANTUM) {
+        current->ticks_used = 0;
+        should_yield = 1;
+      }
+    }
+
+    release(&current->lock);
+  }
+
+  return should_yield;
 }
 
-// A fork child's very first scheduling by scheduler()
-// will swtch to forkret.
+// A fork child's first scheduling switches to forkret.
 void
 forkret(void)
 {
@@ -667,30 +854,25 @@ forkret(void)
   static int first = 1;
   struct proc *p = myproc();
 
-  // Still holding p->lock from scheduler.
   release(&p->lock);
 
   if (first) {
     first = 0;
 
-    // File system initialization must be run in the context of a
-    // regular process (e.g., because it calls sleep), and thus cannot
-    // be run from main().
     fsinit(ROOTDEV);
 
-    // We can invoke kexec() now that the file system is initialized.
-    // Put the return value (argc) of kexec into a0.
-    p->trapframe->a0 = kexec("/init", (char *[]){"/init", 0});
+    p->trapframe->a0 =
+        kexec("/init", (char *[]){"/init", 0});
 
-    if (p->trapframe->a0 == -1) {
+    if (p->trapframe->a0 == -1)
       panic("exec");
-    }
   }
 
-  // Return to user space, mimicking usertrap()'s return.
   prepare_return();
+
   uint64 satp = MAKE_SATP(p->pagetable);
   uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
+
   ((void (*)(uint64))trampoline_userret)(satp);
 }
 
@@ -706,11 +888,11 @@ sleep_prepare(void *chan)
     panic("sleep_prepare: zero chan");
 
   p->chan = chan;
+
   release(&p->lock);
 }
 
-// Put the thread to sleep.
-// Assumes sleep_prepare() was called before.
+// Put the current process to sleep.
 void
 sleep(void)
 {
@@ -720,30 +902,32 @@ sleep(void)
 
   if (p->chan != 0) {
     p->state = SLEEPING;
+    p->wait_ticks = 0;
     sched();
   }
 
   release(&p->lock);
 }
 
-// Wake up all processes sleeping on channel chan.
+// Wake up all processes sleeping on chan.
 void
 wakeup(void *chan)
 {
   struct proc *p;
+  uint now = get_ticks_snapshot();
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
 
     if (p->chan == chan) {
-      // If the process is waiting for wakeups on this channel,
-      // signal that the wakeup happened by clearing p->chan.
       p->chan = 0;
 
-      // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNABLE.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+
+        // A process re-enters its current queue here.
+        p->queue_entry_tick = now;
+        p->wait_ticks = 0;
       }
     }
 
@@ -756,9 +940,12 @@ int
 kkill(int pid)
 {
   struct proc *p;
+  uint now;
 
   if (pid == 0)
     return -1;
+
+  now = get_ticks_snapshot();
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
@@ -767,8 +954,9 @@ kkill(int pid)
       p->killed = 1;
 
       if (p->state == SLEEPING) {
-        // Wake process from sleep().
         p->state = RUNNABLE;
+        p->queue_entry_tick = now;
+        p->wait_ticks = 0;
       }
 
       release(&p->lock);
@@ -801,41 +989,33 @@ killed(struct proc *p)
   return k;
 }
 
-// Copy to either a user address, or kernel address,
-// depending on usr_dst.
-// Returns 0 on success, -1 on error.
+// Copy to either a user address or kernel address.
 int
 either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
 {
   struct proc *p = myproc();
 
-  if (user_dst) {
+  if (user_dst)
     return copyout(p->pagetable, p->sz, dst, src, len);
-  } else {
-    memmove((char *)dst, src, len);
-    return 0;
-  }
+
+  memmove((char *)dst, src, len);
+  return 0;
 }
 
-// Copy from either a user address, or kernel address,
-// depending on usr_src.
-// Returns 0 on success, -1 on error.
+// Copy from either a user address or kernel address.
 int
 either_copyin(void *dst, int user_src, uint64 src, uint64 len)
 {
   struct proc *p = myproc();
 
-  if (user_src) {
-    // Correct argument order: kernel destination before user source.
+  if (user_src)
     return copyin(p->pagetable, p->sz, dst, src, len);
-  } else {
-    memmove(dst, (char *)src, len);
-    return 0;
-  }
+
+  memmove(dst, (char *)src, len);
+  return 0;
 }
 
-// Print a process listing to console.
-// Runs when user types ^P on console.
+// Print a process listing for debugging.
 void
 procdump(void)
 {
