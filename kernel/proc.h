@@ -68,13 +68,29 @@ struct trapframe {
   /* 280 */ uint64 t6;
 };
 
-enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+enum procstate {
+  UNUSED,
+  USED,
+  SLEEPING,
+  RUNNABLE,
+  RUNNING,
+  ZOMBIE
+};
 
-// MLFQ configuration
+// Hybrid MLFQ configuration
 #define MLFQ_LEVELS 3
 #define MLFQ_BOOST_INTERVAL 100
 
-// Per-process state
+// Queue identifiers
+#define QUEUE_RR 1
+#define QUEUE_SJF 2
+#define QUEUE_FCFS 3
+
+// Scheduling parameters
+#define MLFQ_RR_QUANTUM 5
+#define MLFQ_AGING_TICKS 800
+
+// Per-process data
 struct proc {
   struct spinlock lock;
 
@@ -85,9 +101,16 @@ struct proc {
   int xstate;
   int pid;
 
-  // MLFQ scheduling information
-  int priority;       // 0 = highest priority
-  int ticks_used;     // CPU ticks used at current priority
+  // Legacy MLFQ fields (used by the current scheduler)
+  int priority;
+  int ticks_used;
+
+  // Hybrid MLFQ scheduling information
+  int queue;
+  uint queue_entry_tick;
+  int wait_ticks;
+  int burst_time;
+  int confidence;
 
   // wait_lock must be held when using this:
   struct proc *parent;
