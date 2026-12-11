@@ -427,13 +427,13 @@ kwait(uint64 addr)
   }
 }
 
-// Per-CPU process scheduler.
-// Selects runnable processes from the highest-priority queue.
+// Per-CPU process scheduler using MLFQ and round-robin.
 void
 scheduler(void)
 {
   struct proc *p;
   struct cpu *c = mycpu();
+  int last_index = -1;
 
   c->proc = 0;
 
@@ -458,9 +458,12 @@ scheduler(void)
 
     int found = 0;
 
-    // Run only processes from the highest-priority queue.
+    // Search circularly to give runnable processes a fair turn.
     if (highest_priority < MLFQ_LEVELS) {
-      for (p = proc; p < &proc[NPROC]; p++) {
+      for (int step = 1; step <= NPROC; step++) {
+        int index = (last_index + step) % NPROC;
+        p = &proc[index];
+
         acquire(&p->lock);
 
         if (p->state == RUNNABLE &&
@@ -473,7 +476,12 @@ scheduler(void)
 
           mycpu()->intena = 0;
           c->proc = 0;
+
+          last_index = index;
           found = 1;
+
+          release(&p->lock);
+          break;
         }
 
         release(&p->lock);
