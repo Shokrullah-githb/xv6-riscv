@@ -567,8 +567,10 @@ mlfq_tick(void)
 
   release(&tickslock);
 
-  if (boost)
+  if (boost) {
     mlfq_boost();
+    return;
+  }
 
   if (p == 0)
     return;
