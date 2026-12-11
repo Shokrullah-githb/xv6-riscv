@@ -15,6 +15,11 @@ struct proc *initproc;
 int nextpid = 1;
 struct spinlock pid_lock;
 
+extern struct spinlock tickslock;
+extern uint ticks;
+
+static uint last_mlfq_boost_tick;
+
 extern void forkret(void);
 static void freeproc(struct proc *p);
 
@@ -519,11 +524,43 @@ yield(void)
   release(&p->lock);
 }
 
-// Account for one CPU timer tick and demote the process when needed.
+// Promote all active processes to the highest MLFQ priority.
+static void
+mlfq_boost(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state != UNUSED) {
+      p->priority = 0;
+      p->ticks_used = 0;
+    }
+
+    release(&p->lock);
+  }
+}
+
+// Account for CPU time and perform periodic priority boosting.
 void
 mlfq_tick(void)
 {
   struct proc *p = myproc();
+  int boost = 0;
+
+  acquire(&tickslock);
+
+  if (ticks >= last_mlfq_boost_tick + MLFQ_BOOST_INTERVAL) {
+    last_mlfq_boost_tick =
+        ticks - (ticks % MLFQ_BOOST_INTERVAL);
+    boost = 1;
+  }
+
+  release(&tickslock);
+
+  if (boost)
+    mlfq_boost();
 
   if (p == 0)
     return;
